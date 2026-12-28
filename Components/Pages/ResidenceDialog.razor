@@ -1,0 +1,69 @@
+@using Clayzor.Lib.Entities.Tree
+@using Microsoft.Data.SqlClient
+
+<MudDialog DefaultFocus="DefaultFocus.FirstChild">
+    <DialogContent>
+        @if (Action == ResidenceAction.Delete)
+        {
+            <MudText>Удалить место «@Row.Name» (код @Row.Id)?</MudText>
+        }
+        else
+        {
+            <ClayText @ref="_field" @bind-Value="_name" Options="_options" />
+        }
+        @if (_issue != null)
+        {
+            <ClayAlert Severity="Severity.Warning" Message="@_issue" />
+        }
+    </DialogContent>
+    <DialogActions>
+        <ClayButton Text="Отмена" Icon="@Icons.Material.Filled.Close" Disabled="@_busy" OnClick="@(() => Dialog.Cancel())" />
+        <ClayButton Text="@(Action == ResidenceAction.Delete ? "Удалить" : "Сохранить")"
+                    Icon="@(Action == ResidenceAction.Delete ? Icons.Material.Filled.Delete : Icons.Material.Filled.Save)"
+                    Disabled="@(!Ready)" OnClick="Save" />
+    </DialogActions>
+</MudDialog>
+
+@code {
+    [CascadingParameter] private IMudDialogInstance Dialog { get; set; } = null!;
+    /// <summary>Версия узла при открытии.</summary>
+    [Parameter, EditorRequired] public Residence Row { get; set; } = null!;
+    /// <summary>Операция меню.</summary>
+    [Parameter] public ResidenceAction Action { get; set; }
+    /// <summary>Вызов владельца с проверкой поколения формы.</summary>
+    [Parameter, EditorRequired] public Func<string, Task> Apply { get; set; } = null!;
+
+    private readonly ClayTextOptions _options = new() { Label = "Место хранения", MaxLength = 100, Required = true };
+    private ClayText? _field;
+    private string? _name, _issue;
+    private bool _busy, _uncertain;
+    private bool Ready => !_busy && !_uncertain && (Action == ResidenceAction.Delete ||
+        !string.IsNullOrWhiteSpace(_name) && _name.Trim() != Row.Name.Trim());
+
+    /// <inheritdoc />
+    protected override void OnInitialized() => _name = Action == ResidenceAction.Child ? "" : Row.Name;
+
+    /// <inheritdoc />
+    protected override async Task OnAfterRenderAsync(bool firstRender)
+    {
+        if (firstRender && _field != null) await _field.FocusAsync();
+    }
+
+    private async Task Save()
+    {
+        if (!Ready) return;
+        _options.Disabled = _busy = true;
+        try
+        {
+            await Apply(_name ?? "");
+            Dialog.Close(DialogResult.Ok(true));
+        }
+        catch (FormatException error) { _issue = error.Message; }
+        catch (Exception error) when (error is SqlException or OperationCanceledException or InvalidOperationException)
+        {
+            _uncertain = true;
+            _issue = "Изменение не подтверждено. Закройте диалог и обновите дерево перед повтором.";
+        }
+        finally { _options.Disabled = _busy = false; }
+    }
+}

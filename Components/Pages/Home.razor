@@ -1,0 +1,356 @@
+@page "/"
+@page "/Search"
+@page "/Search.aspx"
+@using Clayzor.Lib.Entities.Tree
+@using Clayzor.Lib.Entities.Inventory
+@using Dapper
+@using Clayzor.Lib.Web.Controls.Components.Tree.State
+@using Clayzor.Lib.Web.Controls.Services
+@using Clayzor.Lib.DALC
+@using Microsoft.Data.SqlClient
+@inject NavigationManager Navigation
+@inject IConfiguration Config
+@inject AuthenticationStateProvider Auth
+@inject IDialogService Dialogs
+@inject IEnumerable<ResidenceRule> Rules
+@using Clayzor.Lib.Web.Controls.Components.Filter
+@inject DbManager People
+@inject IJSRuntime JS
+@implements IDisposable
+
+<ClaySearchPage Title="Справочник мест хранения">
+    <div class="d-flex flex-column flex-grow-1 overflow-hidden">
+        @if (_message != null)
+        {
+            <MudAlert Severity="Severity.Warning">@_message</MudAlert>
+        }
+        @if (_tree != null && _options != null && _entry != null)
+        {
+                    <div class="d-flex align-center clay-tree-external-toolbar residences-search" @oninput="TrackSearchInput">
+                        <ClayTreeQuickSearch Tree="_view" />
+                        <MudBadge Content="@(_view?.ActiveFilterCount ?? 0)" Visible="@(_view?.ActiveFilterCount > 0)" Color="Color.Primary" Overlap="true">
+                            <ClayButton Icon="@Icons.Material.Filled.FilterList" Text="@(_view?.FilterTooltip ?? "Фильтр")"
+                                        OnClick="@(() => _view!.OpenFilterDialogAsync())" />
+                        </MudBadge>
+                        @if (_view?.HasActiveFilter == true)
+                        {
+                            <ClayButton Icon="@Icons.Material.Filled.Close" Text="Удалить фильтр" OnClick="@(() => _view!.ClearFilterAsync())" />
+                        }
+                        <ClayButton Icon="@Icons.Material.Filled.Refresh" Text="Обновить дерево" OnClick="RefreshAsync" Disabled="@_sending" />
+                    </div>
+            @if (_tree.Matches != null)
+            {
+                <span role="status">Найдено: @_tree.Count. @(_tree.Count > 100 ? "Показаны первые 100. Уточните фильтр." : "")</span>
+            }
+            <ClayTreeView @key="_tree" @ref="_view" Options="_options" DataSource="_tree" CustomStateStore="_tree"
+                          ConditionType="@ResidenceConditions.Kind" Conditions="_conditions" ResolveConditionsAsync="_catalog!.ResolveAsync">
+                <NodeTemplate Context="node">
+                    @if (_entry.Mode == 1 && CanChoose(node))
+                    {
+                        <ClayButton Text="Выбрать" Icon="@Icons.Material.Filled.ArrowBack" OnClick="@(() => Choose(node))" />
+                    }
+                    <span class="clay-tree-node-text" title="@node.Text" data-clay-tree-caption
+                          @onclick="@(() => _view!.SelectNodeAsync(node))" @onclick:stopPropagation="true"
+                          @ondblclick="@(() => Choose(node))">(@node.Id) @node.Text</span>
+                    @if (_entry.Mode == 0 && node.RawId is int key && _tree.Rows.TryGetValue(key, out var item))
+                    {
+                        <ClayMenu Icon="@Icons.Material.Filled.MoreVert" Class="clay-tree-node-menu"
+                                  AnchorOrigin="Origin.BottomLeft" TransformOrigin="Origin.TopLeft">
+                            <MudMenuItem Icon="@Icons.Material.Filled.Edit" OnClick="@(() => Edit(item, ResidenceAction.Rename))">Редактировать</MudMenuItem>
+                            <MudMenuItem Icon="@Icons.Material.Filled.Add" OnClick="@(() => Edit(item, ResidenceAction.Child))">Добавить дочерний</MudMenuItem>
+                            @if (item.Parent > 0)
+                            {
+                                <MudMenuItem Icon="@Icons.Material.Filled.ContentCopy" OnClick="@(() => Edit(item, ResidenceAction.Copy))">Копировать</MudMenuItem>
+                                <MudMenuItem Icon="@Icons.Material.Filled.Delete" OnClick="@(() => Edit(item, ResidenceAction.Delete))">Удалить</MudMenuItem>
+                            }
+                        </ClayMenu>
+                    }
+                </NodeTemplate>
+            </ClayTreeView>
+            @if (_entry.Mode > 0)
+            {
+                <div class="clay-search-selection">
+                    @if (_entry.Mode >= 2)
+                    {
+                        <span title="@string.Join(", ", _checks.Select(x => x.Name))">Выбрано: @_checks.Length</span>
+                        @if (_checks.Length > 0)
+                        {
+                            <ClayButton Text="Очистить выбор" Icon="@Icons.Material.Filled.ClearAll" Disabled="@_sending"
+                                        OnClick="@(() => { if (!_sending) _checks = []; })" />
+                        }
+                        @if (Conflict) { <span role="alert">Уберите родительский или дочерний узел.</span> }
+                        <ClayButton Text="Сохранить" Icon="@Icons.Material.Filled.Save" Disabled="@(Conflict || Busy)" OnClick="@(() => Send(_checks))" />
+                    }
+                    <ClayButton Text="Отмена" Icon="@Icons.Material.Filled.Close" Disabled="@_sending" OnClick="Cancel" />
+                </div>
+            }
+        }
+    </div>
+</ClaySearchPage>
+
+@code {
+    [Inject(Key = "DS_user")] private DbManager Users { get; set; } = null!;
+    private Employee? CurrentUser { get; set; }
+    private ResidenceEntry? _entry;
+    private ResidenceTree? _tree;
+    private ResidenceConditions? _catalog;
+    private ClayNamedCondition[] _conditions = [];
+    private ResidenceData? _data;
+    private ClayTreeView? _view;
+    private ClayTreeOptions? _options;
+    private BranchChoice[] _checks = [];
+    private string? _message, _address, _input, _applied;
+    private Task SyncFilter() => InvokeAsync(() =>
+    {
+        if (_view != null && _applied != _view.QuickSearchText)
+        {
+            if (string.IsNullOrEmpty(_view.QuickSearchText) && _input == _applied) _input = "";
+            _applied = _view.QuickSearchText;
+        }
+        StateHasChanged();
+    });
+    private CancellationTokenSource _source = new();
+    private bool _ready, _focus, _sending;
+    private int _inputRevision;
+    private bool Conflict => _entry?.Mode == 2 && BranchChoice.Conflict(_checks);
+    private bool Busy => _sending || _tree?.Loading != false || (_input?.Trim() ?? "") != (_view?.QuickSearchText ?? "");
+    private void TrackSearchInput(ChangeEventArgs args)
+    {
+        _inputRevision++;
+        _input = args.Value?.ToString();
+    }
+    private bool CanChoose(ClayTreeNode node) => !Busy && node.RawId is int id && _tree!.Rows.ContainsKey(id)
+        && (_tree.Matches == null || node.IsMatch);
+
+    /// <inheritdoc />
+    protected override Task OnParametersSetAsync() => _ready && Navigation.Uri != _address ? Load(false) : Task.CompletedTask;
+
+    /// <inheritdoc />
+    protected override async Task OnAfterRenderAsync(bool firstRender)
+    {
+        if (firstRender)
+        {
+            _ready = true;
+            await Load(false);
+            StateHasChanged();
+        }
+        else if (_focus && _view != null)
+        {
+            _focus = false;
+            if (!string.IsNullOrWhiteSpace(_input)) await _view.QuickSearchAsync(_input);
+            StateHasChanged();
+            await JS.InvokeAsync<bool>("clayGridInline.focusFirst", ".residences-search input");
+        }
+    }
+
+    private Task RefreshAsync() => _sending ? Task.CompletedTask : Load(true);
+
+    private async Task Load(bool refresh)
+    {
+        _source.Cancel();
+        _source.Dispose();
+        _source = new();
+        var ct = _source.Token;
+        _address = Navigation.Uri;
+        _message = null;
+        _sending = false;
+        _tree = null;
+        _view = null;
+        if (!refresh) _checks = [];
+        try
+        {
+            var entry = ResidenceEntry.Parse(new Uri(_address), Config);
+            var user = CurrentUser ?? await Employee.GetCurrentWithRolesAsync(Users,
+                (await Auth.GetAuthenticationStateAsync()).User.Identity?.Name, ct);
+            if (ct.IsCancellationRequested) return;
+            if (user is not { Id: > 0 }) throw new FormatException("Не удалось определить сотрудника.");
+            CurrentUser = user;
+            var data = new ResidenceData(People, Users, user.Id);
+            var catalog = new ResidenceConditions(Users, Rules, user,
+                async () => (await Auth.GetAuthenticationStateAsync()).User.Identity?.Name);
+            var choices = await catalog.ReadAsync(ct);
+            var rows = await data.ReadAsync(ct);
+            var template = entry.Template ?? await data.TemplateAsync(entry.Clid, ct) ?? entry.Fallback;
+            if (ct.IsCancellationRequested) return;
+            var tree = new ResidenceTree(data, rows, entry.Clid, entry.Template != null || Config.GetValue<bool>("Residences:ReadOnlySettings"), BranchChoice.Codes(template),
+                () => ct.IsCancellationRequested ? Task.CompletedTask : SyncFilter())
+            {
+                Expanded = () => ct.IsCancellationRequested ? null : _view?.ExpandedIds
+            };
+            if (entry.Mode == 1 && entry.Selected.Length == 1 && tree.Rows.ContainsKey(entry.Selected[0]))
+                tree.InitialSelection = entry.Selected[0];
+            if (entry.Mode >= 2 && !refresh)
+            {
+                if (entry.Selected.Any(id => !tree.Rows.ContainsKey(id))) throw new FormatException("Не все выбранные места доступны.");
+                _checks = rows.Where(x => entry.Selected.Contains(x.Id)).Select(x => x.Choice).ToArray();
+            }
+            if (refresh && _checks.Any(x => tree.Rows.GetValueOrDefault(x.Id)?.Choice != x))
+            {
+                _checks = _checks.Select(x => tree.Rows.GetValueOrDefault(x.Id)?.Choice == x
+                    ? x : x with { Name = "Недоступное или изменённое место" }).ToArray();
+                _message = "Выбор изменился. Снимите недоступные отметки или очистите выбор.";
+            }
+            _conditions = choices.Select(x => new ClayNamedCondition(x.Kind, x.Id, x.Caption)).ToArray();
+            _catalog = catalog;
+            _data = data;
+            _entry = entry;
+            _tree = tree;
+            _applied = null;
+            _input = refresh ? _input : entry.Search;
+            _focus = true;
+            _options = new()
+            {
+                TreeId = $"residences-{user.Id}-{entry.Clid}", SelectSql = SQLQueries.ResidenceTree,
+                HierarchyMode = ClayTreeHierarchyMode.NestedSet, PersistExpandedState = true,
+                Schema = new() { ParentColumn = "Parent", IdColumn = "Id", TextColumn = "QuickText", LeftColumn = "L", RightColumn = "R" },
+                ShowFilterToolbar = false, OrderBy = "L", ShowLines = true, AccessibleLabel = "Места хранения",
+                EmptyText = rows.Length == 0 ? "У Вас нет доступных мест хранения. Обратитесь к своему руководителю" : "Места хранения не найдены.",
+                MaxFilterRecords = 100, EnableDragDrop = entry.Mode == 0,
+                ReparentNodeAsync = (node, parent) => Move(tree, node,
+                    parent?.RawId is int key ? tree.Rows.GetValueOrDefault(key) : null, false),
+                ReorderNodeAsync = (node, left) => Move(tree, node, tree.Rows.Values.FirstOrDefault(x => x.L == left), true),
+                FilterColumns = [new() { SqlName = "Name", DisplayName = "Место хранения", ColumnType = ColumnType.Text },
+                                 new() { SqlName = "Id", DisplayName = "Код", ColumnType = ColumnType.Number }],
+                SelectionMode = entry.Mode >= 2 ? ClayTreeSelectionMode.Multiple : ClayTreeSelectionMode.Single,
+                IsChecked = node => _checks.Any(x => x.Id.ToString() == node.Id),
+                ToggleCheckedAsync = node =>
+                {
+                    if (!ct.IsCancellationRequested && CanChoose(node) && entry.Mode >= 2)
+                        _checks = tree.Rows[(int)node.RawId!].Choice.Toggle(_checks, entry.Mode == 3);
+                    return InvokeAsync(StateHasChanged);
+                }
+            };
+        }
+        catch (OperationCanceledException) when (ct.IsCancellationRequested) { }
+        catch (SqlException) { /* ClayErrorBar */ }
+        catch (UnauthorizedAccessException) { if (!ct.IsCancellationRequested) _message = "Доступ к условиям изменился."; }
+        catch (FormatException e) { if (!ct.IsCancellationRequested) _message = e.Message; }
+    }
+
+    private bool _editing;
+    private async Task Edit(Residence row, ResidenceAction action)
+    {
+        var tree = _tree;
+        if (_editing || Busy || _entry?.Mode != 0 || tree?.Rows.GetValueOrDefault(row.Id) != row) return;
+        _editing = true;
+        try
+        {
+            var title = action switch
+            {
+                ResidenceAction.Child => "Новое дочернее место",
+                ResidenceAction.Copy => "Копирование места хранения",
+                ResidenceAction.Delete => "Удаление места хранения",
+                _ => "Редактирование места хранения"
+            };
+            var dialog = await Dialogs.ShowExAsync<ResidenceDialog>(title, new DialogParameters
+            {
+                [nameof(ResidenceDialog.Row)] = row,
+                [nameof(ResidenceDialog.Action)] = action,
+                [nameof(ResidenceDialog.Apply)] = (Func<string, Task>)(name => Change(tree, row, action, null, name))
+            }, new DialogOptionsEx { DragMode = MudDialogDragMode.Simple, FullWidth = true, MaxWidth = MaxWidth.Small,
+                BackdropClick = false, CloseOnEscapeKey = false, CloseButton = false });
+            await dialog.Result;
+        }
+        finally { _editing = false; }
+    }
+
+    private async Task Change(ResidenceTree tree, Residence row, ResidenceAction action, Residence? target, string name)
+    {
+        var owner = _entry;
+        var ct = _source.Token;
+        if (_sending || owner?.Mode != 0 || tree != _tree || CurrentUser == null)
+            throw new InvalidOperationException();
+        _sending = true;
+        try
+        {
+            var principal = (await Auth.GetAuthenticationStateAsync()).User.Identity;
+            if (principal?.IsAuthenticated != true ||
+                (await Employee.GetCurrentAsync(Users, principal.Name, ct))?.Id != CurrentUser.Id)
+                throw new FormatException("Не удалось подтвердить сотрудника.");
+            ct.ThrowIfCancellationRequested();
+            await _data!.ChangeAsync(action, row, target, name, ct);
+            if (!ct.IsCancellationRequested)
+            {
+                await Load(true);
+                if (_tree == null) _message = "Изменение сохранено. Повторите чтение справочника.";
+                await InvokeAsync(StateHasChanged);
+            }
+        }
+        finally { if (!ct.IsCancellationRequested) _sending = false; }
+    }
+
+    private async Task<bool> Move(ResidenceTree tree, ClayTreeNode node, Residence? target, bool sort)
+    {
+        if (tree != _tree || _entry?.Mode != 0 || _editing || Busy || node.RawId is not int id ||
+            !tree.Rows.TryGetValue(id, out var row)) return false;
+        if (tree.Matches != null) _message = "Перед перемещением сбросьте фильтр.";
+        else if (!ResidenceData.CanMove(row, target, sort)) _message = "Недопустимое перемещение.";
+        else
+        {
+            try
+            {
+                await Change(tree, row, sort ? ResidenceAction.Reorder : ResidenceAction.Reparent, target, row.Name);
+                // После записи создан новый снимок с новыми границами всех ветвей.
+                // Старый ClayTree не должен перечитывать уровни из предыдущего снимка.
+                return false;
+            }
+            catch (Exception e) when (e is OperationCanceledException or SqlException or InvalidOperationException or FormatException)
+            {
+                if (tree == _tree) _message = "Перемещение не подтверждено. Обновите дерево.";
+            }
+        }
+        await InvokeAsync(StateHasChanged);
+        return false;
+    }
+
+    private Task Choose(ClayTreeNode node) => _entry?.Mode == 1 && CanChoose(node)
+        ? Send([_tree!.Rows[(int)node.RawId!].Choice]) : Task.CompletedTask;
+
+    private async Task Send(BranchChoice[] rows)
+    {
+        if (Busy || Conflict || _entry is not { Mode: > 0 } entry) return;
+        var ct = _source.Token;
+        _sending = true;
+        var revision = _inputRevision;
+        var sent = false;
+        try
+        {
+            var fresh = (await _data!.ReadAsync(ct)).ToDictionary(x => x.Id);
+            if (ct.IsCancellationRequested || revision != _inputRevision || Navigation.Uri != _address || (_input?.Trim() ?? "") != (_view?.QuickSearchText ?? "")) return;
+            if (rows.Any(x => fresh.GetValueOrDefault(x.Id)?.Choice != x))
+                throw new FormatException("Выбор изменился или недоступен. Обновите справочник.");
+            if (entry.Request != null)
+            {
+                var ordered = rows.OrderBy(x => x.Id).ToArray();
+                object value = entry.Items ? ordered.Select(x => new { value = x.Id, label = x.Name }).ToArray()
+                    : entry.Mode == 1 ? ordered.Single().Id : ordered.Select(x => x.Id).ToArray();
+                sent = await JS.InvokeAsync<bool>("claySelectAdvancedSearch.returnValue", ct, entry.Request, value);
+            }
+            else if (entry.Mvc)
+                sent = await ClayDialogResult.ReturnAsync(JS, Navigation, Config,
+                    rows.Select(x => new { value = x.Id.ToString(), label = x.Name }).ToArray(), entry.Mode >= 2);
+            else if (rows.Any(x => x.Name.IndexOfAny(['\u001e','\u001f']) >= 0))
+                throw new FormatException("Подпись содержит разделитель формата V3.");
+            else
+                sent = await JS.InvokeAsync<bool>("residenceLegacy.finish", ct, rows.Length == 0 ? "-1\u001f" :
+                    string.Join("\u001e", rows.Select(x => $"{x.Id}\u001f{x.Name}")));
+            if (!sent && !ct.IsCancellationRequested) _message = "Нет подтверждения от исходного окна.";
+        }
+        catch (OperationCanceledException) when (ct.IsCancellationRequested) { }
+        catch (SqlException) { /* ClayErrorBar */ }
+        catch (JSException) { if (!ct.IsCancellationRequested) _message = "Окно недоступно."; }
+        catch (FormatException ex) { if (!ct.IsCancellationRequested) _message = ex.Message; }
+        finally { if (!ct.IsCancellationRequested) _sending = sent; }
+    }
+
+    private async Task Cancel()
+    {
+        if (_sending) return;
+        if (_entry?.Mvc == true) await ClayDialogResult.ReturnAsync(JS, Navigation, Config, 0, false);
+        else if (_entry?.Request != null) await JS.InvokeVoidAsync("claySelectAdvancedSearch.close");
+        else await JS.InvokeAsync<bool>("residenceLegacy.finish", (object?)null);
+    }
+
+    /// <inheritdoc />
+    public void Dispose() { _source.Cancel(); _source.Dispose(); }
+}

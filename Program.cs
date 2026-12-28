@@ -1,3 +1,5 @@
+using Kesco.App.Web.Residences.Services;
+using Clayzor.Lib.Entities.Tree;
 using Clayzor.Lib.Web.Controls.Components.Presence;
 using Microsoft.AspNetCore.DataProtection;
 using Clayzor.Lib.DALC;
@@ -26,6 +28,14 @@ var claySettings = builder.Configuration.BindClaySettings();
 builder.Services.AddSingleton(claySettings);
 DapperColumnMapper.Initialize();
 
+// Только утверждённые коды из конфигурации сервера, без SQL из настроек.
+foreach (var rule in builder.Configuration.GetSection("Residences:Conditions").GetChildren())
+{
+    if (!int.TryParse(rule.Key, out var id) || id <= 0 || rule.Value is not ("Branch" or "Leaf"))
+        throw new InvalidOperationException("Некорректное сопоставление условий мест хранения.");
+    builder.Services.AddSingleton(new ResidenceRule(id, Enum.Parse<ResidencePredicate>(rule.Value), user => user.Id > 0));
+}
+
 builder.Services.AddScoped<ClayErrorService>();
 builder.Services.AddScoped<ISqlErrorHandler>(sp => sp.GetRequiredService<ClayErrorService>());
 builder.Services.AddScoped<DbManager>(sp => new DbManager(claySettings.ConnectionString,
@@ -35,6 +45,8 @@ DbManager NamedDatabase(IServiceProvider scope, string name) =>
         impersonationIdentityResolver: () => ClaySqlWindowsIdentity.ResolveAsync(scope));
 builder.Services.AddKeyedScoped<DbManager>("DS_user", (scope, _) => NamedDatabase(scope, "DS_user"));
 builder.Services.AddKeyedScoped<DbManager>("DS_person", (scope, _) => NamedDatabase(scope, "DS_person"));
+builder.Services.AddSoapCore();
+builder.Services.AddScoped<IResidenceSoap, ResidenceSoap>();
 builder.Services.AddClayEntityPresence();
 builder.Services.AddScoped<ClayDbReconnectService>();
 builder.Services.AddScoped<ClayFormWindowService>();
@@ -84,5 +96,18 @@ app.UseAuthorization();
 if (draftSettings.Enabled)
     DraftKeyEndpoint.Map(app);
 app.MapClayDialogResult();
+((IEndpointRouteBuilder)app).UseSoapEndpoint<IResidenceSoap>(options =>
+{
+    options.Path = "/srv.asmx";
+    options.UseLegacyWsdlNaming = true;
+    options.SoapSerializer = SoapSerializer.XmlSerializer;
+    options.EncoderOptions =
+    [
+        new SoapEncoderOptions { BindingName = "srvSoap", PortName = "srvSoap", MessageVersion = MessageVersion.Soap11 },
+        new SoapEncoderOptions { BindingName = "srvSoap12", PortName = "srvSoap12", MessageVersion = MessageVersion.CreateVersion(System.ServiceModel.EnvelopeVersion.Soap12, AddressingVersion.None) }
+    ];
+    options.HttpPostEnabled = false;
+    options.HttpsPostEnabled = false;
+});
 app.MapRazorComponents<App>().AddInteractiveServerRenderMode();
 app.Run();
