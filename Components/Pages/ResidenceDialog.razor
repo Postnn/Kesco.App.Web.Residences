@@ -17,10 +17,9 @@
         }
     </DialogContent>
     <DialogActions>
-        <ClayButton Text="Отмена" Icon="@Icons.Material.Filled.Close" Disabled="@_busy" OnClick="@(() => Dialog.Cancel())" />
-        <ClayButton Text="@(Action == ResidenceAction.Delete ? "Удалить" : "Сохранить")"
-                    Icon="@(Action == ResidenceAction.Delete ? Icons.Material.Filled.Delete : Icons.Material.Filled.Save)"
-                    Disabled="@(!Ready)" OnClick="Save" />
+        <ClayToolbarButton Options="@(Action == ResidenceAction.Delete ? _delete : _save)"
+                           Disabled="@(!Ready)" OnClick="Save" />
+        <ClayToolbarButton Options="_cancel" Disabled="@_busy" OnClick="@(() => Dialog.Cancel())" />
     </DialogActions>
 </MudDialog>
 
@@ -33,6 +32,18 @@
     /// <summary>Вызов владельца с проверкой поколения формы.</summary>
     [Parameter, EditorRequired] public Func<string, Task> Apply { get; set; } = null!;
 
+    private readonly ClayToolbarButtonOptions _save = new()
+    {
+        Text = "Сохранить", Icon = Icons.Material.Filled.Save, Variant = Variant.Filled, Color = Color.Primary
+    };
+    private readonly ClayToolbarButtonOptions _delete = new()
+    {
+        Text = "Удалить", Icon = Icons.Material.Filled.Delete, Variant = Variant.Filled, Color = Color.Error
+    };
+    private readonly ClayToolbarButtonOptions _cancel = new()
+    {
+        Text = "Отмена", Icon = Icons.Material.Filled.Close, Variant = Variant.Outlined
+    };
     private readonly ClayTextOptions _options = new() { Label = "Место хранения", MaxLength = 100, Required = true };
     private ClayText? _field;
     private string? _name, _issue;
