@@ -57,15 +57,24 @@
                     <span class="clay-tree-node-text" title="@node.Text" data-clay-tree-caption
                           @onclick="@(() => _view!.SelectNodeAsync(node))" @onclick:stopPropagation="true"
                           @ondblclick="@(() => Choose(node))"><span class="mud-text-disabled">(@node.Id)</span> @node.Text</span>
-                    @if (_entry.Mode == 0 && node.RawId is int key && _tree.Rows.TryGetValue(key, out var item))
+                    @if (_entry.Mode == 0 && (_access.CanUpdate || _access.CanInsert || _access.CanDelete && node.Parent != null) && node.RawId is int key && _tree.Rows.TryGetValue(key, out var item))
                     {
                         <ClayMenu Icon="@Icons.Material.Filled.MoreVert" Class="clay-tree-node-menu"
                                   AnchorOrigin="Origin.BottomLeft" TransformOrigin="Origin.TopLeft">
-                            <MudMenuItem Icon="@Icons.Material.Filled.Edit" OnClick="@(() => Edit(item, ResidenceAction.Rename))">Редактировать</MudMenuItem>
-                            <MudMenuItem Icon="@Icons.Material.Filled.Add" OnClick="@(() => Edit(item, ResidenceAction.Child))">Добавить дочерний</MudMenuItem>
-                            @if (item.Parent > 0)
+                            @if (_access.CanUpdate)
+                            {
+                                <MudMenuItem Icon="@Icons.Material.Filled.Edit" OnClick="@(() => Edit(item, ResidenceAction.Rename))">Редактировать</MudMenuItem>
+                            }
+                            @if (_access.CanInsert)
+                            {
+                                <MudMenuItem Icon="@Icons.Material.Filled.Add" OnClick="@(() => Edit(item, ResidenceAction.Child))">Добавить дочерний</MudMenuItem>
+                            }
+                            @if (_access.CanInsert && item.Parent > 0)
                             {
                                 <MudMenuItem Icon="@Icons.Material.Filled.ContentCopy" OnClick="@(() => Edit(item, ResidenceAction.Copy))">Копировать</MudMenuItem>
+                            }
+                            @if (_access.CanDelete && item.Parent > 0)
+                            {
                                 <MudMenuItem Icon="@Icons.Material.Filled.Delete" OnClick="@(() => Edit(item, ResidenceAction.Delete))">Удалить</MudMenuItem>
                             }
                         </ClayMenu>
@@ -170,6 +179,9 @@
             if (ct.IsCancellationRequested) return;
             if (user is not { Id: > 0 }) throw new FormatException("Не удалось определить сотрудника.");
             CurrentUser = user;
+            var access = await ResidenceData.PermissionsAsync(People, ct);
+            if (ct.IsCancellationRequested) return;
+            _access = access;
             var data = new ResidenceData(People, Users, user.Id);
             var catalog = new ResidenceConditions(Users, Rules, user,
                 async () => (await Auth.GetAuthenticationStateAsync()).User.Identity?.Name);
@@ -210,7 +222,7 @@
                 Schema = new() { ParentColumn = "Parent", IdColumn = "Id", TextColumn = "QuickText", LeftColumn = "L", RightColumn = "R" },
                 ShowFilterToolbar = false, OrderBy = "L", ShowLines = true, AccessibleLabel = "Места хранения",
                 EmptyText = rows.Length == 0 ? "У Вас нет доступных мест хранения. Обратитесь к своему руководителю" : "Места хранения не найдены.",
-                MaxFilterRecords = 100, EnableDragDrop = entry.Mode == 0,
+                MaxFilterRecords = 100, EnableDragDrop = entry.Mode == 0 && access.CanUpdate,
                 ReparentNodeAsync = (node, parent) => Move(tree, node,
                     parent?.RawId is int key ? tree.Rows.GetValueOrDefault(key) : null, false),
                 ReorderNodeAsync = (node, left) => Move(tree, node, tree.Rows.Values.FirstOrDefault(x => x.L == left), true),
@@ -232,11 +244,12 @@
         catch (FormatException e) { if (!ct.IsCancellationRequested) _message = e.Message; }
     }
 
+    private TablePermissions _access = new();
     private bool _editing;
     private async Task Edit(Residence row, ResidenceAction action)
     {
         var tree = _tree;
-        if (_editing || Busy || _entry?.Mode != 0 || tree?.Rows.GetValueOrDefault(row.Id) != row) return;
+        if (!ResidenceData.Allows(_access,action) || _editing || Busy || _entry?.Mode != 0 || tree?.Rows.GetValueOrDefault(row.Id) != row) return;
         _editing = true;
         try
         {
@@ -286,7 +299,7 @@
 
     private async Task<bool> Move(ResidenceTree tree, ClayTreeNode node, Residence? target, bool sort)
     {
-        if (tree != _tree || _entry?.Mode != 0 || _editing || Busy || node.RawId is not int id ||
+        if (!_access.CanUpdate || tree != _tree || _entry?.Mode != 0 || _editing || Busy || node.RawId is not int id ||
             !tree.Rows.TryGetValue(id, out var row)) return false;
         if (tree.Matches != null) _message = "Перед перемещением сбросьте фильтр.";
         else if (!ResidenceData.CanMove(row, target, sort)) _message = "Недопустимое перемещение.";
