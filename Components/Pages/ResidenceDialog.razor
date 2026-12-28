@@ -1,8 +1,9 @@
 @using Clayzor.Lib.Entities.Tree
 @using Microsoft.Data.SqlClient
 
-<MudDialog DefaultFocus="DefaultFocus.FirstChild">
+<MudDialog DefaultFocus="@(Action == ResidenceAction.Delete ? DefaultFocus.LastChild : DefaultFocus.FirstChild)">
     <DialogContent>
+        <Clayzor.Lib.Web.Controls.Components.ClayErrorBar InDialog="true" />
         @if (Action == ResidenceAction.Delete)
         {
             <MudText>Удалить место «@Row.Name» (код @Row.Id)?</MudText>
@@ -17,9 +18,16 @@
         }
     </DialogContent>
     <DialogActions>
-        <ClayToolbarButton Options="@(Action == ResidenceAction.Delete ? _delete : _save)"
-                           Disabled="@(!Ready)" OnClick="Save" />
-        <ClayToolbarButton Options="_cancel" Disabled="@_busy" OnClick="@(() => Dialog.Cancel())" />
+        <ClayDialogActions OnConfirm="Save" ShowConfirm="@(Action != ResidenceAction.Delete)"
+                           ConfirmDisabled="@(!Ready)"
+                           OnCancel="@(() => Dialog.Cancel())" CancelDisabled="@_busy">
+            <Leading>
+                @if (Action == ResidenceAction.Delete)
+                {
+                    <ClayToolbarButton Options="_delete" Disabled="@(!Ready)" OnClick="Save" />
+                }
+            </Leading>
+        </ClayDialogActions>
     </DialogActions>
 </MudDialog>
 
@@ -32,17 +40,9 @@
     /// <summary>Вызов владельца с проверкой поколения формы.</summary>
     [Parameter, EditorRequired] public Func<string, Task> Apply { get; set; } = null!;
 
-    private readonly ClayToolbarButtonOptions _save = new()
-    {
-        Text = "Сохранить", Icon = Icons.Material.Filled.Save, Variant = Variant.Filled, Color = Color.Primary
-    };
     private readonly ClayToolbarButtonOptions _delete = new()
     {
         Text = "Удалить", Icon = Icons.Material.Filled.Delete, Variant = Variant.Filled, Color = Color.Error
-    };
-    private readonly ClayToolbarButtonOptions _cancel = new()
-    {
-        Text = "Отмена", Icon = Icons.Material.Filled.Close, Variant = Variant.Outlined
     };
     private readonly ClayTextOptions _options = new() { Label = "Место хранения", MaxLength = 100, Required = true };
     private ClayText? _field;
@@ -63,6 +63,7 @@
     private async Task Save()
     {
         if (!Ready) return;
+        _issue = null;
         _options.Disabled = _busy = true;
         try
         {
@@ -70,7 +71,13 @@
             Dialog.Close(DialogResult.Ok(true));
         }
         catch (FormatException error) { _issue = error.Message; }
-        catch (Exception error) when (error is SqlException or OperationCanceledException or InvalidOperationException)
+        catch (SqlException error) when (ClayErrorService.IsPermissionDenied(error))
+        {
+            // Отказ в доступе подтверждён сервером. Ввод сохраняется, причину показывает ClayErrorBar.
+            _issue = null;
+        }
+        catch (SqlException) { _uncertain = true; }
+        catch (Exception error) when (error is OperationCanceledException or InvalidOperationException)
         {
             _uncertain = true;
             _issue = "Изменение не подтверждено. Закройте диалог и обновите дерево перед повтором.";

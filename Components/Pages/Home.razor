@@ -19,28 +19,33 @@
 @implements IDisposable
 
 <ClaySearchPage Title="Справочник мест хранения">
-    <div class="d-flex flex-column flex-grow-1 overflow-hidden">
+    <section class="clay-tree-panel-pane territorial-search-tree-panel mud-paper mud-elevation-1"
+             aria-label="Места хранения">
         @if (_message != null)
         {
             <MudAlert Severity="Severity.Warning">@_message</MudAlert>
         }
         @if (_tree != null && _options != null && _entry != null)
         {
-                    <div class="d-flex align-center clay-tree-external-toolbar residences-search" @oninput="TrackSearchInput">
-                        <ClayTreeQuickSearch Tree="_view" />
-                        <MudBadge Content="@(_view?.ActiveFilterCount ?? 0)" Visible="@(_view?.ActiveFilterCount > 0)" Color="Color.Primary" Overlap="true">
-                            <ClayButton Icon="@Icons.Material.Filled.FilterList" Text="@(_view?.FilterTooltip ?? "Фильтр")"
-                                        OnClick="@(() => _view!.OpenFilterDialogAsync())" />
-                        </MudBadge>
-                        @if (_view?.HasActiveFilter == true)
-                        {
-                            <ClayButton Icon="@Icons.Material.Filled.Close" Text="Удалить фильтр" OnClick="@(() => _view!.ClearFilterAsync())" />
-                        }
-                        <ClayButton Icon="@Icons.Material.Filled.Refresh" Text="Обновить дерево" OnClick="RefreshAsync" Disabled="@_sending" />
-                    </div>
+            <div class="clay-search-toolbar territorial-search-tree-actions">
+                <span class="clay-tree-panel-title">Места хранения</span>
+                <div class="d-flex align-center clay-tree-external-toolbar residences-search justify-end flex-grow-1"
+                     @oninput="TrackSearchInput">
+                    <ClayTreeQuickSearch Tree="_view" />
+                    <MudBadge Content="@(_view?.ActiveFilterCount ?? 0)" Visible="@(_view?.ActiveFilterCount > 0)" Color="Color.Primary" Overlap="true">
+                        <ClayButton Icon="@Icons.Material.Filled.FilterList" Text="@(_view?.FilterTooltip ?? "Фильтр")"
+                                    OnClick="@(() => _view!.OpenFilterDialogAsync())" />
+                    </MudBadge>
+                    @if (_view?.HasActiveFilter == true)
+                    {
+                        <ClayButton Icon="@Icons.Material.Filled.Close" Text="Удалить фильтр" OnClick="@(() => _view!.ClearFilterAsync())" />
+                    }
+                    <ClayButton Icon="@Icons.Material.Filled.Refresh" Text="Обновить дерево" OnClick="RefreshAsync" Disabled="@_sending" />
+                </div>
+            </div>
             @if (_tree.Matches != null)
             {
-                <span role="status">Найдено: @_tree.Count. @(_tree.Count > 100 ? "Показаны первые 100. Уточните фильтр." : "")</span>
+                <span class="clay-search-summary clay-tree-toolbar-info" role="status">Найдено: @_tree.Count. @(_tree.Count > 100 ? "Показаны первые 100. Уточните фильтр." : "")</span>
             }
             <ClayTreeView @key="_tree" @ref="_view" Options="_options" DataSource="_tree" CustomStateStore="_tree"
                           ConditionType="@ResidenceConditions.Kind" Conditions="_conditions" ResolveConditionsAsync="_catalog!.ResolveAsync">
@@ -51,7 +56,7 @@
                     }
                     <span class="clay-tree-node-text" title="@node.Text" data-clay-tree-caption
                           @onclick="@(() => _view!.SelectNodeAsync(node))" @onclick:stopPropagation="true"
-                          @ondblclick="@(() => Choose(node))">(@node.Id) @node.Text</span>
+                          @ondblclick="@(() => Choose(node))"><span class="mud-text-disabled">(@node.Id)</span> @node.Text</span>
                     @if (_entry.Mode == 0 && node.RawId is int key && _tree.Rows.TryGetValue(key, out var item))
                     {
                         <ClayMenu Icon="@Icons.Material.Filled.MoreVert" Class="clay-tree-node-menu"
@@ -79,13 +84,13 @@
                                         OnClick="@(() => { if (!_sending) _checks = []; })" />
                         }
                         @if (Conflict) { <span role="alert">Уберите родительский или дочерний узел.</span> }
-                        <ClayButton Text="Сохранить" Icon="@Icons.Material.Filled.Save" Disabled="@(Conflict || Busy)" OnClick="@(() => Send(_checks))" />
                     }
-                    <ClayButton Text="Отмена" Icon="@Icons.Material.Filled.Close" Disabled="@_sending" OnClick="Cancel" />
+                    <ClayDialogActions OnConfirm="@(() => Send(_checks))" ShowConfirm="@(_entry.Mode >= 2)"
+                                       ConfirmDisabled="@(Conflict || Busy)" OnCancel="Cancel" CancelDisabled="@_sending" />
                 </div>
             }
         }
-    </div>
+    </section>
 </ClaySearchPage>
 
 @code {
