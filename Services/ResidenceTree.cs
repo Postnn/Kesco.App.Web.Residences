@@ -99,8 +99,8 @@ internal sealed class ResidenceTree : IClayTreeDataSource, IClayTreeStateStore
         }
         catch (Microsoft.Data.SqlClient.SqlException)
         {
-            if (generation == _revision) { Failed = true; Matches = []; Count = -1; _followup = true; }
-            return new([]);
+            if (generation == _revision) { Failed = true; Matches = null; Count = -1; _followup = false; }
+            return new([], "Поиск не выполнен. Обновите дерево.");
         }
         finally { if (generation == _revision) { Loading = false; await _changed(); } }
     }

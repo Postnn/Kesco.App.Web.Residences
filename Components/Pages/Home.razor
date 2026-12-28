@@ -15,6 +15,7 @@
 @inject IEnumerable<ResidenceRule> Rules
 @using Clayzor.Lib.Web.Controls.Components.Filter
 @inject DbManager People
+@inject IServiceProvider Diagnostics
 @inject IJSRuntime JS
 @implements IDisposable
 
@@ -47,16 +48,13 @@
                     <ClayButton Icon="@Icons.Material.Filled.Refresh" Text="Обновить дерево" OnClick="RefreshAsync" Disabled="@_sending" />
                 </div>
             </div>
-            @if (!_readFailed && _tree.Failed)
-            {
-                <span role="status">Поиск не выполнен. Обновите дерево.</span>
-            }
-            else if (!_readFailed && _tree.Matches != null)
+            @if (!_readFailed && !_tree.Failed && _tree.Matches != null)
             {
                 <span class="clay-search-summary clay-tree-toolbar-info" role="status">Найдено: @_tree.Count. @(_tree.Count > 100 ? "Показаны первые 100. Уточните фильтр." : "")</span>
             }
             <div inert="@(_readFailed || !_loadFinished)" style="@(_readFailed ? "display:none" : "display:contents")">
-            <ClayTreeView @key="_address" @ref="_view" Options="_options" DataSource="_tree" CustomStateStore="_tree"
+            @{ var renderedTree = _tree; }
+            <ClayTreeView @key="_address" @ref="_view" Options="_options" DataSource="_tree" CustomStateStore="_tree" OnLoadError="@(_ => renderedTree.Failed = true)"
                           ConditionType="@ResidenceConditions.Kind" Conditions="_conditions" ResolveConditionsAsync="_catalog!.ResolveAsync">
                 <NodeTemplate Context="node">
                     @if (_entry.Mode == 1 && CanChoose(node))
@@ -357,7 +355,9 @@
             {
                 if (tree == _tree)
                 {
-                    _message = null;
+                    _message = Diagnostics.GetService(typeof(ClayErrorService)) is ClayErrorService panel && panel.IsCurrent(error)
+                        ? null : ClayErrorService.IsPermissionDenied(error) ? "Недостаточно прав для перемещения."
+                        : "Результат перемещения неизвестен. Обновите дерево.";
                     _moveUnknown = !ClayErrorService.IsPermissionDenied(error);
                     if (_moveUnknown && _options != null) _options.EnableDragDrop = false;
                 }
