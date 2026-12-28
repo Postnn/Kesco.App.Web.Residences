@@ -9,8 +9,8 @@ namespace Kesco.App.Web.Residences.Services;
 /// <summary>Уровни одного доступного снимка. Отметки не входят в состояние раскрытия.</summary>
 internal sealed class ResidenceTree : IClayTreeDataSource, IClayTreeStateStore
 {
-    internal readonly Dictionary<int, Residence> Rows;
-    private readonly ILookup<int, Residence> _children;
+    internal Dictionary<int, Residence> Rows;
+    private ILookup<int, Residence> _children;
     private readonly ResidenceData _data;
     private readonly Func<Task> _changed;
     private readonly int _clid;
@@ -21,6 +21,7 @@ internal sealed class ResidenceTree : IClayTreeDataSource, IClayTreeStateStore
     internal HashSet<int>? Matches;
     internal int Count;
     internal int? InitialSelection;
+    internal bool Failed;
     internal bool Loading;
     internal Func<IReadOnlySet<string>?>? Expanded { get; init; }
     private readonly SemaphoreSlim _writes = new(1,1);
@@ -67,6 +68,7 @@ internal sealed class ResidenceTree : IClayTreeDataSource, IClayTreeStateStore
             if (_followup) { _followup = false; return new([]); }
             _revision++;
             Loading = false;
+            Failed = false;
             Matches = null;
             await _changed();
         }
@@ -81,9 +83,13 @@ internal sealed class ResidenceTree : IClayTreeDataSource, IClayTreeStateStore
         Loading = true;
         try
         {
-            var ids = (await _data.MatchesAsync(whereClause, dp, ct)).Where(Rows.ContainsKey).ToArray();
+            var snapshot = (await _data.MatchesAsync(whereClause, dp, ct)).ToArray();
             ct.ThrowIfCancellationRequested();
             if (generation != _revision) return new([]);
+            Failed = false;
+            Rows = snapshot.ToDictionary(x => x.Id);
+            _children = snapshot.ToLookup(x => x.Parent is int parent && Rows.ContainsKey(parent) ? parent : 0);
+            var ids = snapshot.Where(x => x.Matched).Select(x => x.Id).ToArray();
             Count = ids.Length;
             Matches = ids.Take(100).ToHashSet();
             var paths = Paths(Matches);
@@ -93,7 +99,7 @@ internal sealed class ResidenceTree : IClayTreeDataSource, IClayTreeStateStore
         }
         catch (Microsoft.Data.SqlClient.SqlException)
         {
-            if (generation == _revision) { Matches = []; Count = 0; _followup = true; }
+            if (generation == _revision) { Failed = true; Matches = []; Count = -1; _followup = true; }
             return new([]);
         }
         finally { if (generation == _revision) { Loading = false; await _changed(); } }

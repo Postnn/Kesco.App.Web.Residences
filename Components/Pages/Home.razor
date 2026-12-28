@@ -25,9 +25,13 @@
         {
             <MudAlert Severity="Severity.Warning">@_message</MudAlert>
         }
+        @if (_ready && _readFailed && _loadFinished)
+        {
+            <ClayToolbarButton Options="_retryRead" OnClick="RefreshAsync" Disabled="@_sending" />
+        }
         @if (_tree != null && _options != null && _entry != null)
         {
-            <div class="clay-search-toolbar territorial-search-tree-actions">
+            <div class="clay-search-toolbar territorial-search-tree-actions" hidden="@_readFailed" inert="@_readFailed">
                 <span class="clay-tree-panel-title">Места хранения</span>
                 <div class="d-flex align-center clay-tree-external-toolbar residences-search justify-end flex-grow-1"
                      @oninput="TrackSearchInput">
@@ -43,11 +47,16 @@
                     <ClayButton Icon="@Icons.Material.Filled.Refresh" Text="Обновить дерево" OnClick="RefreshAsync" Disabled="@_sending" />
                 </div>
             </div>
-            @if (_tree.Matches != null)
+            @if (!_readFailed && _tree.Failed)
+            {
+                <span role="status">Поиск не выполнен. Обновите дерево.</span>
+            }
+            else if (!_readFailed && _tree.Matches != null)
             {
                 <span class="clay-search-summary clay-tree-toolbar-info" role="status">Найдено: @_tree.Count. @(_tree.Count > 100 ? "Показаны первые 100. Уточните фильтр." : "")</span>
             }
-            <ClayTreeView @key="_tree" @ref="_view" Options="_options" DataSource="_tree" CustomStateStore="_tree"
+            <div inert="@(_readFailed || !_loadFinished)" style="@(_readFailed ? "display:none" : "display:contents")">
+            <ClayTreeView @key="_address" @ref="_view" Options="_options" DataSource="_tree" CustomStateStore="_tree"
                           ConditionType="@ResidenceConditions.Kind" Conditions="_conditions" ResolveConditionsAsync="_catalog!.ResolveAsync">
                 <NodeTemplate Context="node">
                     @if (_entry.Mode == 1 && CanChoose(node))
@@ -81,7 +90,8 @@
                     }
                 </NodeTemplate>
             </ClayTreeView>
-            @if (_entry.Mode > 0)
+            </div>
+            @if (!_readFailed && _entry.Mode > 0)
             {
                 <div class="clay-search-selection">
                     @if (_entry.Mode >= 2)
@@ -124,10 +134,12 @@
         StateHasChanged();
     });
     private CancellationTokenSource _source = new();
-    private bool _ready, _focus, _sending;
+    private bool _ready, _focus, _sending, _loadFinished, _moveUnknown, _readFailed, _initialized;
+    private long _snapshot;
+    private readonly ClayToolbarButtonOptions _retryRead = new() { Text = "Повторить чтение", Icon = Icons.Material.Filled.Refresh };
     private int _inputRevision;
     private bool Conflict => _entry?.Mode == 2 && BranchChoice.Conflict(_checks);
-    private bool Busy => _sending || _tree?.Loading != false || (_input?.Trim() ?? "") != (_view?.QuickSearchText ?? "");
+    private bool Busy => !_loadFinished || _readFailed || _tree?.Failed == true || _sending || _tree?.Loading != false || (_input?.Trim() ?? "") != (_view?.QuickSearchText ?? "");
     private void TrackSearchInput(ChangeEventArgs args)
     {
         _inputRevision++;
@@ -157,7 +169,7 @@
         }
     }
 
-    private Task RefreshAsync() => _sending ? Task.CompletedTask : Load(true);
+    private Task RefreshAsync() => _sending ? Task.CompletedTask : Load(_initialized);
 
     private async Task Load(bool refresh)
     {
@@ -168,9 +180,15 @@
         _address = Navigation.Uri;
         _message = null;
         _sending = false;
-        _tree = null;
-        _view = null;
-        if (!refresh) _checks = [];
+        _loadFinished = false;
+        _readFailed = true;
+        if (!refresh)
+        {
+            _initialized = false;
+            _tree = null;
+            _view = null;
+            _checks = [];
+        }
         try
         {
             var entry = ResidenceEntry.Parse(new Uri(_address), Config);
@@ -203,21 +221,24 @@
             }
             if (refresh && _checks.Any(x => tree.Rows.GetValueOrDefault(x.Id)?.Choice != x))
             {
-                _checks = _checks.Select(x => tree.Rows.GetValueOrDefault(x.Id)?.Choice == x
-                    ? x : x with { Name = "Недоступное или изменённое место" }).ToArray();
+                _checks = _checks.Select(x => tree.Rows.GetValueOrDefault(x.Id)?.Choice
+                    ?? x with { Name = "Недоступное место", Left = 0, Right = 0 }).ToArray();
                 _message = "Выбор изменился. Снимите недоступные отметки или очистите выбор.";
             }
             _conditions = choices.Select(x => new ClayNamedCondition(x.Kind, x.Id, x.Caption)).ToArray();
             _catalog = catalog;
             _data = data;
             _entry = entry;
+            _initialized = true;
+            _readFailed = false;
+            _moveUnknown = false;
             _tree = tree;
             _applied = null;
             _input = refresh ? _input : entry.Search;
             _focus = true;
             _options = new()
             {
-                TreeId = $"residences-{user.Id}-{entry.Clid}", SelectSql = SQLQueries.ResidenceTree,
+                RootId = ++_snapshot, TreeId = $"residences-{user.Id}-{entry.Clid}", SelectSql = SQLQueries.ResidenceTree,
                 HierarchyMode = ClayTreeHierarchyMode.NestedSet, PersistExpandedState = true,
                 Schema = new() { ParentColumn = "Parent", IdColumn = "Id", TextColumn = "QuickText", LeftColumn = "L", RightColumn = "R" },
                 ShowFilterToolbar = false, OrderBy = "L", ShowLines = true, AccessibleLabel = "Места хранения",
@@ -230,11 +251,30 @@
                                  new() { SqlName = "Id", DisplayName = "Код", ColumnType = ColumnType.Number }],
                 SelectionMode = entry.Mode >= 2 ? ClayTreeSelectionMode.Multiple : ClayTreeSelectionMode.Single,
                 IsChecked = node => _checks.Any(x => x.Id.ToString() == node.Id),
-                ToggleCheckedAsync = node =>
+                ToggleCheckedAsync = async node =>
                 {
                     if (!ct.IsCancellationRequested && CanChoose(node) && entry.Mode >= 2)
-                        _checks = tree.Rows[(int)node.RawId!].Choice.Toggle(_checks, entry.Mode == 3);
-                    return InvokeAsync(StateHasChanged);
+                    {
+                        var id = (int)node.RawId!;
+                        var previous = _checks;
+                        var revision = _inputRevision;
+                        _sending = true;
+                        try
+                        {
+                            if (previous.Any(x => x.Id == id)) _checks = previous.Where(x => x.Id != id).ToArray();
+                            else
+                            {
+                                var snapshot = await data.ReadAsync(ct);
+                                if (!ct.IsCancellationRequested && revision == _inputRevision && previous == _checks)
+                                    _checks = BranchChoice.ToggleSnapshot(previous, id, snapshot.Select(x => x.Choice), entry.Mode == 3, node.Left, node.Right);
+                            }
+                        }
+                        catch (OperationCanceledException) when (ct.IsCancellationRequested) { }
+                        catch (SqlException) { /* ClayErrorBar */ }
+                        catch (FormatException error) { if (!ct.IsCancellationRequested) _message = error.Message; }
+                        finally { if (!ct.IsCancellationRequested) _sending = false; }
+                    }
+                    await InvokeAsync(StateHasChanged);
                 }
             };
         }
@@ -242,6 +282,7 @@
         catch (SqlException) { /* ClayErrorBar */ }
         catch (UnauthorizedAccessException) { if (!ct.IsCancellationRequested) _message = "Доступ к условиям изменился."; }
         catch (FormatException e) { if (!ct.IsCancellationRequested) _message = e.Message; }
+        finally { if (!ct.IsCancellationRequested) _loadFinished = true; }
     }
 
     private TablePermissions _access = new();
@@ -249,7 +290,7 @@
     private async Task Edit(Residence row, ResidenceAction action)
     {
         var tree = _tree;
-        if (!ResidenceData.Allows(_access,action) || _editing || Busy || _entry?.Mode != 0 || tree?.Rows.GetValueOrDefault(row.Id) != row) return;
+        if (_moveUnknown || !ResidenceData.Allows(_access,action) || _editing || Busy || _entry?.Mode != 0 || tree?.Rows.GetValueOrDefault(row.Id) != row) return;
         _editing = true;
         try
         {
@@ -276,7 +317,7 @@
     {
         var owner = _entry;
         var ct = _source.Token;
-        if (_sending || owner?.Mode != 0 || tree != _tree || CurrentUser == null)
+        if (_moveUnknown || _readFailed || _sending || owner?.Mode != 0 || tree != _tree || CurrentUser == null)
             throw new InvalidOperationException();
         _sending = true;
         try
@@ -290,7 +331,7 @@
             if (!ct.IsCancellationRequested)
             {
                 await Load(true);
-                if (_tree == null) _message = "Изменение сохранено. Повторите чтение справочника.";
+                if (_readFailed) _message = "Изменение сохранено. Повторите чтение справочника.";
                 await InvokeAsync(StateHasChanged);
             }
         }
@@ -299,7 +340,7 @@
 
     private async Task<bool> Move(ResidenceTree tree, ClayTreeNode node, Residence? target, bool sort)
     {
-        if (!_access.CanUpdate || tree != _tree || _entry?.Mode != 0 || _editing || Busy || node.RawId is not int id ||
+        if (_moveUnknown || !_access.CanUpdate || tree != _tree || _entry?.Mode != 0 || _editing || Busy || node.RawId is not int id ||
             !tree.Rows.TryGetValue(id, out var row)) return false;
         if (tree.Matches != null) _message = "Перед перемещением сбросьте фильтр.";
         else if (!ResidenceData.CanMove(row, target, sort)) _message = "Недопустимое перемещение.";
@@ -312,8 +353,18 @@
                 // Старый ClayTree не должен перечитывать уровни из предыдущего снимка.
                 return false;
             }
-            catch (Exception e) when (e is OperationCanceledException or SqlException or InvalidOperationException or FormatException)
+            catch (SqlException error)
             {
+                if (tree == _tree)
+                {
+                    _message = null;
+                    _moveUnknown = !ClayErrorService.IsPermissionDenied(error);
+                    if (_moveUnknown && _options != null) _options.EnableDragDrop = false;
+                }
+            }
+            catch (Exception e) when (e is OperationCanceledException or InvalidOperationException or FormatException)
+            {
+                if (tree == _tree) _moveUnknown = e is not FormatException;
                 if (tree == _tree) _message = "Перемещение не подтверждено. Обновите дерево.";
             }
         }
@@ -352,7 +403,9 @@
             else
                 sent = await JS.InvokeAsync<bool>("residenceLegacy.finish", ct, rows.Length == 0 ? "-1\u001f" :
                     string.Join("\u001e", rows.Select(x => $"{x.Id}\u001f{x.Name}")));
-            if (!sent && !ct.IsCancellationRequested) _message = "Нет подтверждения от исходного окна.";
+            if (!sent && !ct.IsCancellationRequested) _message = entry.Request == null && !entry.Mvc
+                ? "Канал V3 занят или недоступен. Отмените выбор и откройте окно заново."
+                : "Нет подтверждения от исходного окна.";
         }
         catch (OperationCanceledException) when (ct.IsCancellationRequested) { }
         catch (SqlException) { /* ClayErrorBar */ }
