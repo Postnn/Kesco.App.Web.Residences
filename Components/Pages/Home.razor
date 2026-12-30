@@ -76,10 +76,6 @@
                             {
                                 <MudMenuItem Icon="@Icons.Material.Filled.Add" OnClick="@(() => Edit(item, ResidenceAction.Child))">Добавить дочерний</MudMenuItem>
                             }
-                            @if (_access.CanInsert && item.Parent > 0)
-                            {
-                                <MudMenuItem Icon="@Icons.Material.Filled.ContentCopy" OnClick="@(() => Edit(item, ResidenceAction.Copy))">Копировать</MudMenuItem>
-                            }
                             @if (_access.CanDelete && item.Parent > 0)
                             {
                                 <MudMenuItem Icon="@Icons.Material.Filled.Delete" OnClick="@(() => Edit(item, ResidenceAction.Delete))">Удалить</MudMenuItem>
@@ -205,10 +201,14 @@
             var rows = await data.ReadAsync(ct);
             var template = entry.Template ?? await data.TemplateAsync(entry.Clid, ct) ?? entry.Fallback;
             if (ct.IsCancellationRequested) return;
-            var tree = new ResidenceTree(data, rows, entry.Clid, entry.Template != null || Config.GetValue<bool>("Residences:ReadOnlySettings"), BranchChoice.Codes(template),
-                () => ct.IsCancellationRequested ? Task.CompletedTask : SyncFilter())
+            var state = ResidenceTree.Parse(template);
+            if (entry.Mode != 0) state.SelectedIds = [];
+            var tree = new ResidenceTree(data, rows, entry.Clid,
+                entry.Template != null || entry.Mode != 0 || entry.Selected.Length != 0 || Config.GetValue<bool>("Residences:ReadOnlySettings"),
+                state, () => ct.IsCancellationRequested ? Task.CompletedTask : SyncFilter())
             {
-                Expanded = () => ct.IsCancellationRequested ? null : _view?.ExpandedIds
+                Expanded = () => ct.IsCancellationRequested ? null : _view?.ExpandedIds,
+                Selected = () => ct.IsCancellationRequested ? null : ((IClayTreeView?)_view)?.SelectedIds
             };
             if (entry.Mode == 1 && entry.Selected.Length == 1 && tree.Rows.ContainsKey(entry.Selected[0]))
                 tree.InitialSelection = entry.Selected[0];

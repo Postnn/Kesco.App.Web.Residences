@@ -1,3 +1,4 @@
+using System.Globalization;
 using Clayzor.Lib.Entities.Tree;
 using Clayzor.Lib.Web.Controls.Components.Tree.DataSources;
 using Clayzor.Lib.Web.Controls.Components.Tree.Models;
@@ -15,7 +16,8 @@ internal sealed class ResidenceTree : IClayTreeDataSource, IClayTreeStateStore
     private readonly Func<Task> _changed;
     private readonly int _clid;
     private readonly bool _fixed;
-    private HashSet<string> _expanded;
+    private ClayTreeState _initial;
+    private HashSet<int> _expanded;
     private bool _followup;
     private int _revision;
     internal HashSet<int>? Matches;
@@ -24,10 +26,12 @@ internal sealed class ResidenceTree : IClayTreeDataSource, IClayTreeStateStore
     internal bool Failed;
     internal bool Loading;
     internal Func<IReadOnlySet<string>?>? Expanded { get; init; }
-    private readonly SemaphoreSlim _writes = new(1,1);
+    internal Func<IReadOnlySet<string>?>? Selected { get; init; }
+    private readonly SemaphoreSlim _writes = new(1, 1);
+    private string? _last;
 
     internal ResidenceTree(ResidenceData data, Residence[] rows, int clid, bool fixedTemplate,
-        int[] expanded, Func<Task> changed)
+        ClayTreeState initial, Func<Task> changed)
     {
         Rows = rows.ToDictionary(x => x.Id);
         _children = rows.ToLookup(x => x.Parent is int parent && Rows.ContainsKey(parent) ? parent : 0);
@@ -35,8 +39,18 @@ internal sealed class ResidenceTree : IClayTreeDataSource, IClayTreeStateStore
         _changed = changed;
         _clid = clid;
         _fixed = fixedTemplate;
-        _expanded = Paths(expanded).Select(x => x.ToString()).ToHashSet();
+        _expanded = Paths(Ids(initial.ExpandedIds));
+        if (initial.SelectedIds.FirstOrDefault() is not string selected ||
+            !int.TryParse(selected, NumberStyles.None, CultureInfo.InvariantCulture, out var selectedId) || !Rows.ContainsKey(selectedId))
+            initial.SelectedIds = [];
+        initial.ExpandedIds = _expanded.Select(x => x.ToString(CultureInfo.InvariantCulture)).ToHashSet();
+        _initial = initial;
+        _last = Encode(initial);
     }
+
+    private static IEnumerable<int> Ids(IEnumerable<string>? ids) => ids is null ? [] : ids
+        .Select(x => int.TryParse(x, NumberStyles.None, CultureInfo.InvariantCulture, out var id) ? id : 0)
+        .Where(x => x > 0);
 
     private HashSet<int> Paths(IEnumerable<int> ids)
     {
@@ -48,6 +62,27 @@ internal sealed class ResidenceTree : IClayTreeDataSource, IClayTreeStateStore
                 next = parent;
         }
         return result;
+    }
+
+    internal static ClayTreeState Parse(string? value)
+    {
+        var result = new ClayTreeState();
+        if (string.IsNullOrWhiteSpace(value)) return result;
+        var parts = value.Split('|', 2);
+        result.ExpandedIds = BranchChoice.Codes(parts[0]).Select(x => x.ToString(CultureInfo.InvariantCulture)).ToHashSet();
+        if (parts.Length == 2 && !string.IsNullOrWhiteSpace(parts[1]))
+            result.SelectedIds = BranchChoice.Codes(parts[1]).Take(1)
+                .Select(x => x.ToString(CultureInfo.InvariantCulture)).ToHashSet();
+        return result;
+    }
+
+    internal static string Encode(ClayTreeState state)
+    {
+        var open = Ids(state.ExpandedIds).Distinct().Order().ToList();
+        var selected = Ids(state.SelectedIds).Cast<int?>().FirstOrDefault();
+        string Build() => string.Join(',', open) + (selected.HasValue ? "|" + selected.Value : "");
+        while (Build().Length > 1000 && open.Count > 0) open.RemoveAt(open.Count - 1);
+        return Build();
     }
 
     private ClayTreeNode Map(Residence row, ClayTreeNode? parent, bool branch = false) => new()
@@ -106,25 +141,45 @@ internal sealed class ResidenceTree : IClayTreeDataSource, IClayTreeStateStore
     }
 
     /// <inheritdoc />
-    public Task<ClayTreeState?> LoadAsync(string treeId, CancellationToken ct = default) =>
-        Task.FromResult<ClayTreeState?>(Matches == null ? new()
+    public Task<ClayTreeState?> LoadAsync(string treeId, CancellationToken ct = default)
+    {
+        if (Matches != null) return Task.FromResult<ClayTreeState?>(null);
+        var liveOpen = Expanded?.Invoke();
+        var liveSelected = Selected?.Invoke();
+        var selected = InitialSelection.HasValue ? InitialSelection.Value.ToString(CultureInfo.InvariantCulture)
+            : liveSelected is { Count: > 0 } ? liveSelected.FirstOrDefault() : _initial.SelectedIds.FirstOrDefault();
+        var open = Paths(Ids(liveOpen is { Count: > 0 } ? liveOpen : _initial.ExpandedIds));
+        if (selected != null && int.TryParse(selected, NumberStyles.None, CultureInfo.InvariantCulture, out var id) && Rows.ContainsKey(id))
         {
-            ExpandedIds = InitialSelection is int id
-                ? [.._expanded, ..Paths([id]).Where(key => key != id).Select(key => key.ToString())] : [.._expanded],
-            SelectedIds = InitialSelection is int selected ? [selected.ToString()] : []
-        } : null);
+            if (InitialSelection.HasValue) open.UnionWith(Paths([id]).Where(key => key != id));
+        }
+        else
+            selected = null;
+        return Task.FromResult<ClayTreeState?>(new ClayTreeState
+        {
+            ExpandedIds = open.Select(x => x.ToString(CultureInfo.InvariantCulture)).ToHashSet(),
+            SelectedIds = selected == null ? [] : [selected]
+        });
+    }
 
     /// <inheritdoc />
     public async Task SaveAsync(string treeId, ClayTreeState state, CancellationToken ct = default)
     {
         if (_fixed || Loading || Matches != null || Expanded?.Invoke() is not { } current) return;
-        var ids = current.ToHashSet();
+        var open = Paths(Ids(current)).Select(x => x.ToString(CultureInfo.InvariantCulture)).ToHashSet();
+        var selected = state.SelectedIds.FirstOrDefault();
+        if (selected == null || !int.TryParse(selected, NumberStyles.None, CultureInfo.InvariantCulture, out var id) || !Rows.ContainsKey(id))
+            selected = null;
+        var next = new ClayTreeState { ExpandedIds = open, SelectedIds = selected == null ? [] : [selected] };
+        var value = Encode(next);
         await _writes.WaitAsync(ct);
         try
         {
-            if (Expanded?.Invoke() == null || _expanded.SetEquals(ids)) return;
-            await _data.SaveAsync(_clid, ids.Count == 0 ? " " : string.Join(",", ids.Order()));
-            _expanded = ids;
+            if (value == _last) return;
+            await _data.SaveAsync(_clid, value.Length == 0 ? " " : value);
+            _initial = Parse(value);
+            _expanded = Paths(Ids(_initial.ExpandedIds));
+            _last = value;
         }
         catch (Microsoft.Data.SqlClient.SqlException) { /* ClayErrorBar */ }
         finally { _writes.Release(); }
